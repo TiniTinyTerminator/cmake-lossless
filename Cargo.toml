@@ -1,0 +1,7 @@
+[package]
+name = "cmake-lossless"
+version = "0.1.0"
+edition = "2024"
+description = "Lossless CMake parser — correct handling of all three argument types, multi-line calls, bracket strings, and nested argument groups"
+
+[dev-dependencies]
