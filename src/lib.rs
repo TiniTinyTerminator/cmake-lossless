@@ -40,6 +40,7 @@
 //! assert!(matches!(file.nodes[1], Node::If(_)));
 //! ```
 
+pub mod emit;
 pub mod eval;
 pub mod vars;
 

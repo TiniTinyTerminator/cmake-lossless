@@ -26,11 +26,12 @@
 
 ## Round-trip / output
 
-- **Pretty-printer / emitter.**  
-  Given a `CMakeFile` (possibly mutated), re-emit CMake source. Needed for
-  in-place rewriting (e.g. migration tool that adds a comment or replaces a
-  `find_package` call). Must preserve whitespace and comments stored in `raw`
-  fields for untouched nodes.
+- ~~**Pretty-printer / emitter.**~~  
+  Done in `src/emit.rs` — `emit::emit(file)` and `emit::emit_with(file, opts)`.
+  Args re-emitted verbatim from `Arg::raw`; canonical 4-space indentation; block
+  structure (if/elseif/else/foreach/while/function/macro/block) reconstructed.
+  Comments are not stored in the AST and are dropped. Inter-arg whitespace
+  (multi-line arg lists) is collapsed to a single space per gap.
 
 ## Tests
 
