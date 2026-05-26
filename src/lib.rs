@@ -1,24 +1,24 @@
-//! Lossless CMake parser, derived from the tree-sitter-cmake grammar.
+//! Lossless CMake parser backed by [tree-sitter-cmake].
 //!
-//! The AST mirrors the grammar's block structure exactly:
+//! The AST mirrors the grammar's block structure:
 //! `if/endif`, `foreach/endforeach`, `while/endwhile`,
 //! `function/endfunction`, `macro/endmacro`, and `block/endblock` are
 //! represented as proper block nodes containing a `Vec<Node>` body.
+//! Comments are preserved as [`Node::Comment`] nodes.
 //! All other commands are [`CommandInvocation`] leaf nodes.
 //!
-//! # Argument types (from the grammar)
+//! # Argument types
 //!
-//! | Kind      | Grammar rule       | Example              |
-//! |-----------|-------------------|----------------------|
-//! | Bracket   | `bracket_argument` | `[[raw string]]`     |
-//! | Quoted    | `quoted_argument`  | `"hello ${WORLD}"`   |
-//! | Unquoted  | `unquoted_argument`| `src/main.cpp`       |
+//! | Kind      | Source syntax        | Example              |
+//! |-----------|---------------------|----------------------|
+//! | Bracket   | `[=*[…]=*]`         | `[[raw string]]`     |
+//! | Quoted    | `"…"`               | `"hello ${WORLD}"`   |
+//! | Unquoted  | bare word / path    | `src/main.cpp`       |
 //!
-//! Nested `(…)` argument groups ([`_paren_argument`] in the grammar) are
-//! **flattened** into the surrounding argument list.
-//!
-//! Variable references (`${V}`, `$ENV{V}`, `$CACHE{V}`) are preserved
-//! verbatim in [`Arg::value`] — this parser does not evaluate them.
+//! Nested `(…)` argument groups are **flattened** into the surrounding
+//! argument list.  Variable references (`${V}`, `$ENV{V}`, `$CACHE{V}`)
+//! and generator expressions (`$<…>`) are preserved verbatim in
+//! [`Arg::value`] — this library does not evaluate them.
 //!
 //! # Example
 //!
@@ -69,6 +69,9 @@ pub enum Node {
     Macro(MacroDef),
     /// `block(…) … endblock()`
     Block(BlockDef),
+    /// A line comment (`# …`) or bracket comment (`#[[ … ]]`).
+    /// Stored verbatim (without the leading indent whitespace).
+    Comment(String),
 }
 
 /// A single `identifier(…)` command invocation (leaf node).
@@ -108,15 +111,16 @@ pub struct IfBlock {
 #[derive(Debug)]
 pub enum Branch<'a> {
     /// The opening `if(condition)` branch.
-    Then    { condition: &'a [Arg], body: &'a [Node] },
+    Then   { condition: &'a [Arg], body: &'a [Node] },
     /// An `elseif(condition)` branch.
-    ElseIf  { condition: &'a [Arg], body: &'a [Node] },
+    ElseIf { condition: &'a [Arg], body: &'a [Node] },
     /// The `else()` branch.
-    Else    {                        body: &'a [Node] },
+    Else   {                        body: &'a [Node] },
 }
 
 impl IfBlock {
-    /// Iterate over all branches in source order: `then`, zero or more `elseif`, optional `else`.
+    /// Iterate over all branches in source order: `then`, zero or more
+    /// `elseif`, optional `else`.
     pub fn branches(&self) -> impl Iterator<Item = Branch<'_>> {
         let then_it = std::iter::once(Branch::Then {
             condition: &self.condition,
@@ -172,18 +176,17 @@ pub struct BlockDef {
 pub struct Arg {
     pub kind: ArgKind,
     /// Semantic value: escapes decoded, bracket/quote delimiters stripped.
-    /// Variable references (`${V}`, `$ENV{V}`, `$CACHE{V}`) are preserved verbatim.
+    /// Variable references (`${V}`, `$ENV{V}`, `$CACHE{V}`) and generator
+    /// expressions (`$<…>`) are preserved verbatim.
     pub value: String,
     /// Original source text including delimiters.
     pub raw: String,
 }
 
 impl Arg {
-    /// Split this argument's value on `;`, as CMake does when expanding list variables.
-    ///
-    /// `\;` in the original source is decoded to a literal `;` during parsing and
-    /// will be treated as a list separator here. Filter empty strings to handle
-    /// leading/trailing/double semicolons that CMake ignores.
+    /// Split this argument's value on `;`, as CMake does when expanding list
+    /// variables.  Empty segments (from leading/trailing/consecutive `;`) are
+    /// filtered out.
     pub fn as_list(&self) -> Vec<&str> {
         self.value.split(';').filter(|s| !s.is_empty()).collect()
     }
@@ -220,21 +223,37 @@ impl std::error::Error for ParseError {}
 
 /// Parse a `CMakeLists.txt` source string into a [`CMakeFile`].
 pub fn parse(src: &str) -> Result<CMakeFile, ParseError> {
-    Parser::new(src).parse_file()
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_cmake::LANGUAGE.into())
+        .map_err(|e| ParseError { message: e.to_string(), line: 0, column: 0 })?;
+
+    let tree = parser
+        .parse(src, None)
+        .ok_or_else(|| ParseError { message: "tree-sitter returned no tree".into(), line: 0, column: 0 })?;
+
+    let root = tree.root_node();
+    if root.has_error() {
+        if let Some(e) = first_parse_error(root, src) {
+            return Err(e);
+        }
+    }
+
+    Ok(translate_file(src, root))
 }
 
 // ── Helpers on CMakeFile ──────────────────────────────────────────────────────
 
 impl CMakeFile {
-    /// Iterate over all [`CommandInvocation`] nodes in the file, recursing into
-    /// block bodies. Block-opening/closing commands themselves are not yielded —
-    /// their data lives in the block node's fields.
+    /// Iterate over all [`CommandInvocation`] nodes in the file, recursing
+    /// into block bodies.  `Function`/`Macro` bodies and `Comment` nodes are
+    /// not yielded.
     pub fn all_commands(&self) -> impl Iterator<Item = &CommandInvocation> {
         AllCommands::new(&self.nodes)
     }
 
-    /// Iterate over top-level nodes with the given command name (case-insensitive).
-    /// Only searches the top level; use [`CMakeFile::all_commands_named`] for a deep search.
+    /// Iterate over top-level `Command` nodes with the given name
+    /// (case-insensitive).  Does not recurse into block bodies.
     pub fn commands_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a CommandInvocation> {
         let lower = name.to_lowercase();
         self.nodes.iter().filter_map(move |n| {
@@ -245,23 +264,23 @@ impl CMakeFile {
         })
     }
 
-    /// Iterate over **all** [`CommandInvocation`] nodes with the given name,
-    /// recursing into block bodies (case-insensitive). Skips `Function`/`Macro` bodies.
+    /// Iterate over **all** `Command` nodes with the given name, recursing
+    /// into block bodies (case-insensitive).  `Function`/`Macro` bodies are
+    /// skipped.
     pub fn all_commands_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a CommandInvocation> {
         let lower = name.to_lowercase();
         self.all_commands().filter(move |c| c.name == lower)
     }
 }
 
-/// Depth-first iterator over all [`CommandInvocation`] nodes in a node slice,
-/// recursing into block bodies.
+/// Depth-first iterator over all [`CommandInvocation`] nodes, recursing into
+/// block bodies.
 ///
-/// `Function` and `Macro` bodies are skipped — they are template definitions,
-/// not executable code. All other block types (`If`, `Foreach`, `While`, `Block`)
-/// are descended into.
+/// `Function` and `Macro` bodies are skipped — they are template definitions.
+/// `Comment` nodes are skipped — they carry no command data.
 ///
-/// Obtain via [`CMakeFile::all_commands`] or construct directly with [`AllCommands::new`]
-/// to iterate over an arbitrary `&[Node]` (e.g. a block body).
+/// Obtain via [`CMakeFile::all_commands`] or directly with
+/// [`AllCommands::new`] to iterate an arbitrary `&[Node]`.
 pub struct AllCommands<'a> {
     stack: Vec<std::slice::Iter<'a, Node>>,
 }
@@ -285,7 +304,6 @@ impl<'a> Iterator for AllCommands<'a> {
                     let body: &'a [Node] = match node {
                         Node::Command(c) => return Some(c),
                         Node::If(b) => {
-                            // Push else, then elseif branches (reversed), then then_body
                             if let Some(e) = &b.else_nodes {
                                 self.stack.push(e.iter());
                             }
@@ -295,9 +313,10 @@ impl<'a> Iterator for AllCommands<'a> {
                             &b.then_nodes
                         }
                         Node::Foreach(b) => &b.body,
-                        Node::While(b) => &b.body,
-                        Node::Function(_) | Node::Macro(_) => { continue; }
-                        Node::Block(b) => &b.body,
+                        Node::While(b)   => &b.body,
+                        Node::Block(b)   => &b.body,
+                        // Skip bodies of template definitions and comments.
+                        Node::Function(_) | Node::Macro(_) | Node::Comment(_) => continue,
                     };
                     self.stack.push(body.iter());
                 }
@@ -306,450 +325,307 @@ impl<'a> Iterator for AllCommands<'a> {
     }
 }
 
-// ── Parser ────────────────────────────────────────────────────────────────────
+// ── tree-sitter translation ───────────────────────────────────────────────────
 
-struct Parser<'a> {
-    src: &'a [u8],
-    pos: usize,
-    line: usize,
-    col: usize,
+fn translate_file(src: &str, root: tree_sitter::Node) -> CMakeFile {
+    let mut nodes = Vec::new();
+    for i in 0..root.child_count() {
+        if let Some(n) = translate_node(src, root.child(i).unwrap()) {
+            nodes.push(n);
+        }
+    }
+    CMakeFile { nodes }
 }
 
-impl<'a> Parser<'a> {
-    fn new(src: &'a str) -> Self {
-        Self { src: src.as_bytes(), pos: 0, line: 1, col: 1 }
+fn translate_node(src: &str, node: tree_sitter::Node) -> Option<Node> {
+    match node.kind() {
+        "normal_command"  => Some(Node::Command(translate_command(src, node))),
+        "if_condition"    => Some(Node::If(translate_if(src, node))),
+        "foreach_loop"    => Some(Node::Foreach(translate_foreach(src, node))),
+        "while_loop"      => Some(Node::While(translate_while(src, node))),
+        "function_def"    => Some(Node::Function(translate_function(src, node))),
+        "macro_def"       => Some(Node::Macro(translate_macro(src, node))),
+        "block_def"       => Some(Node::Block(translate_block_def(src, node))),
+        "line_comment" | "bracket_comment"
+                          => Some(Node::Comment(node_text(src, node).to_string())),
+        _                 => None,
     }
+}
 
-    // ── Primitives ────────────────────────────────────────────────────────────
-
-    fn peek(&self) -> Option<u8> { self.src.get(self.pos).copied() }
-
-    #[allow(dead_code)]
-    fn peek2(&self) -> Option<u8> { self.src.get(self.pos + 1).copied() }
-
-    fn at_end(&self) -> bool { self.pos >= self.src.len() }
-
-    fn advance(&mut self) -> Option<u8> {
-        let b = self.src.get(self.pos).copied()?;
-        self.pos += 1;
-        if b == b'\n' { self.line += 1; self.col = 1; } else { self.col += 1; }
-        Some(b)
-    }
-
-    fn expect(&mut self, ch: u8) -> Result<(), ParseError> {
-        match self.peek() {
-            Some(b) if b == ch => { self.advance(); Ok(()) }
-            other => Err(self.err(format!(
-                "expected {:?} but found {}",
-                ch as char,
-                other.map(|b| format!("{:?}", b as char)).unwrap_or_else(|| "EOF".into()),
-            ))),
+fn translate_command(src: &str, node: tree_sitter::Node) -> CommandInvocation {
+    let line = node.start_position().row + 1;
+    let mut name_raw = String::new();
+    let mut args = Vec::new();
+    for i in 0..node.child_count() {
+        let child = node.child(i).unwrap();
+        match child.kind() {
+            "identifier"    => name_raw = node_text(src, child).to_string(),
+            "argument_list" => args = translate_argument_list(src, child),
+            _ => {}
         }
     }
+    CommandInvocation { name: name_raw.to_lowercase(), name_raw, args, line }
+}
 
-    fn err(&self, msg: impl Into<String>) -> ParseError {
-        ParseError { message: msg.into(), line: self.line, column: self.col }
-    }
-
-    fn slice(&self, start: usize, end: usize) -> &str {
-        std::str::from_utf8(&self.src[start..end]).unwrap_or("")
-    }
-
-    // ── Whitespace / comment skipping ─────────────────────────────────────────
-
-    /// Skip spaces and tabs only (no newlines).
-    fn skip_hspace(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t')) { self.advance(); }
-    }
-
-    /// Skip all separation: spaces, tabs, newlines, and comments.
-    fn skip_sep(&mut self) {
-        loop {
-            match self.peek() {
-                Some(b' ' | b'\t' | b'\n' | b'\r') => { self.advance(); }
-                Some(b'#') => self.skip_comment(),
-                _ => break,
+fn translate_argument_list(src: &str, node: tree_sitter::Node) -> Vec<Arg> {
+    let mut args = Vec::new();
+    for i in 0..node.child_count() {
+        let child = node.child(i).unwrap();
+        // Collect argument nodes; skip "(" ")" (nested paren delimiters — their
+        // argument children are already siblings, so flattening is automatic)
+        // and inline comments (line_comment / bracket_comment inside the arg list).
+        if child.kind() == "argument" {
+            if let Some(arg) = translate_argument(src, child) {
+                args.push(arg);
             }
         }
     }
+    args
+}
 
-    fn skip_comment(&mut self) {
-        debug_assert_eq!(self.peek(), Some(b'#'));
-        self.advance(); // '#'
-        if self.peek() == Some(b'[') {
-            if let Some(level) = self.probe_bracket_open() {
-                self.consume_bracket_open();
-                self.skip_bracket_body(level);
-                return;
+fn translate_argument(src: &str, node: tree_sitter::Node) -> Option<Arg> {
+    for i in 0..node.child_count() {
+        let child = node.child(i).unwrap();
+        match child.kind() {
+            "unquoted_argument" => {
+                let raw = node_text(src, child).to_string();
+                let value = decode_unquoted(&raw);
+                return Some(Arg { kind: ArgKind::Unquoted, value, raw });
             }
-        }
-        while !matches!(self.peek(), None | Some(b'\n')) { self.advance(); }
-    }
-
-    // ── Bracket open/close ────────────────────────────────────────────────────
-
-    fn probe_bracket_open(&self) -> Option<usize> {
-        let mut i = self.pos;
-        if self.src.get(i).copied() != Some(b'[') { return None; }
-        i += 1;
-        let level_start = i;
-        while self.src.get(i).copied() == Some(b'=') { i += 1; }
-        let level = i - level_start;
-        if self.src.get(i).copied() == Some(b'[') { Some(level) } else { None }
-    }
-
-    fn consume_bracket_open(&mut self) -> usize {
-        self.advance(); // '['
-        let mut level = 0;
-        while self.peek() == Some(b'=') { self.advance(); level += 1; }
-        self.advance(); // second '['
-        level
-    }
-
-    fn skip_bracket_body(&mut self, level: usize) {
-        loop {
-            match self.peek() {
-                None => break,
-                Some(b']') => {
-                    self.advance();
-                    let mut cnt = 0;
-                    while self.peek() == Some(b'=') && cnt < level { self.advance(); cnt += 1; }
-                    if cnt == level && self.peek() == Some(b']') { self.advance(); break; }
-                }
-                _ => { self.advance(); }
+            "quoted_argument" => {
+                let raw = node_text(src, child).to_string();
+                let value = decode_quoted(&raw);
+                return Some(Arg { kind: ArgKind::Quoted, value, raw });
             }
-        }
-    }
-
-    // ── Argument parsers ──────────────────────────────────────────────────────
-
-    /// `[=*[content]=*]` — content is preserved verbatim.
-    fn parse_bracket_arg(&mut self) -> Result<Arg, ParseError> {
-        let start = self.pos;
-        let level = self.consume_bracket_open();
-
-        // Strip the optional leading newline (CMake grammar rule).
-        if self.peek() == Some(b'\n') { self.advance(); }
-        else if self.peek() == Some(b'\r') {
-            self.advance();
-            if self.peek() == Some(b'\n') { self.advance(); }
-        }
-
-        let value_start = self.pos;
-        loop {
-            match self.peek() {
-                None => return Err(self.err(format!("unterminated bracket argument [{}[", "=".repeat(level)))),
-                Some(b']') => {
-                    let close_start = self.pos;
-                    self.advance();
-                    let mut cnt = 0;
-                    while self.peek() == Some(b'=') && cnt < level { self.advance(); cnt += 1; }
-                    if cnt == level && self.peek() == Some(b']') {
-                        self.advance();
-                        let value = self.slice(value_start, close_start).to_string();
-                        let raw   = self.slice(start, self.pos).to_string();
-                        return Ok(Arg { kind: ArgKind::Bracket, value, raw });
-                    }
-                }
-                _ => { self.advance(); }
+            "bracket_argument" => {
+                let raw = node_text(src, child).to_string();
+                // tree-sitter-cmake strips the optional leading newline from
+                // bracket_argument_content (per the CMake grammar rule).
+                let value = bracket_content(src, child);
+                return Some(Arg { kind: ArgKind::Bracket, value, raw });
             }
+            _ => {}
         }
     }
+    None
+}
 
-    /// `"…"` — escape sequences are decoded; variable refs preserved verbatim.
-    ///
-    /// Grammar: `quoted_element := variable_ref | _quoted_text | escape_sequence`
-    /// `_quoted_text := /[^\\"]/+`  (any char except backslash and quote)
-    fn parse_quoted_arg(&mut self) -> Result<Arg, ParseError> {
-        let start = self.pos;
-        self.expect(b'"')?;
-        let mut value = String::new();
-
-        loop {
-            match self.peek() {
-                None => return Err(self.err("unterminated quoted argument")),
-                Some(b'"')  => { self.advance(); break; }
-                Some(b'\\') => {
-                    self.advance();
-                    match self.peek() {
-                        None           => return Err(self.err("unexpected EOF in escape sequence")),
-                        // Quoted continuation: backslash + newline → nothing
-                        Some(b'\n')    => { self.advance(); }
-                        Some(b'\r')    => { self.advance(); if self.peek() == Some(b'\n') { self.advance(); } }
-                        Some(b't')     => { self.advance(); value.push('\t'); }
-                        Some(b'r')     => { self.advance(); value.push('\r'); }
-                        Some(b'n')     => { self.advance(); value.push('\n'); }
-                        Some(b';')     => { self.advance(); value.push(';'); }
-                        Some(b)        => { self.advance(); value.push(b as char); }
-                    }
-                }
-                Some(b) => { self.advance(); value.push(b as char); }
-            }
+fn bracket_content(src: &str, node: tree_sitter::Node) -> String {
+    for i in 0..node.child_count() {
+        let child = node.child(i).unwrap();
+        if child.kind() == "bracket_argument_content" {
+            return node_text(src, child).to_string();
         }
-        let raw = self.slice(start, self.pos).to_string();
-        Ok(Arg { kind: ArgKind::Quoted, value, raw })
     }
+    String::new()
+}
 
-    /// Unquoted argument — terminates at whitespace, `(`, `)`, `#`, `"`.
-    ///
-    /// Grammar: `unquoted_argument := (variable_ref | _unquoted_text | escape_sequence)+`
-    /// `_unquoted_text := /[^()#"\\]/+`
-    fn parse_unquoted_arg(&mut self) -> Result<Arg, ParseError> {
-        let start = self.pos;
-        let mut value = String::new();
+// ── Block translators ─────────────────────────────────────────────────────────
 
-        loop {
-            match self.peek() {
-                // Grammar: terminating characters for unquoted_argument
-                None | Some(b' ' | b'\t' | b'\n' | b'\r' | b'(' | b')' | b'"' | b'#') => break,
-                Some(b'\\') => {
-                    self.advance();
-                    match self.peek() {
-                        None           => return Err(self.err("unexpected EOF in escape")),
-                        Some(b'\n')    => { self.advance(); }
-                        Some(b'\r')    => { self.advance(); if self.peek() == Some(b'\n') { self.advance(); } }
-                        Some(b't')     => { self.advance(); value.push('\t'); }
-                        Some(b'r')     => { self.advance(); value.push('\r'); }
-                        Some(b'n')     => { self.advance(); value.push('\n'); }
-                        Some(b';')     => { self.advance(); value.push(';'); }
-                        Some(b)        => { self.advance(); value.push(b as char); }
-                    }
-                }
-                Some(b) => { self.advance(); value.push(b as char); }
-            }
-        }
-        let raw = self.slice(start, self.pos).to_string();
-        Ok(Arg { kind: ArgKind::Unquoted, value, raw })
-    }
+fn translate_if(src: &str, node: tree_sitter::Node) -> IfBlock {
+    let line = node.start_position().row + 1;
+    let mut condition = Vec::new();
+    let mut then_nodes = Vec::new();
+    let mut elseif_branches: Vec<(Vec<Arg>, Vec<Node>)> = Vec::new();
+    let mut else_nodes: Option<Vec<Node>> = None;
 
-    /// Parse the argument list inside `(…)`, flattening nested `(…)` groups.
-    ///
-    /// Grammar:
-    /// ```text
-    /// arguments           := argument? separated_arguments*
-    /// separated_arguments := separation+ argument?
-    ///                      | separation* '(' arguments ')'
-    /// ```
-    /// Nested `(…)` groups are flattened: args inside are appended in order.
-    fn parse_args(&mut self) -> Result<Vec<Arg>, ParseError> {
-        let mut args = Vec::new();
-        loop {
-            self.skip_sep();
-            match self.peek() {
-                None => break,
-                Some(b')') => { self.advance(); break; }
-                Some(b'(') => {
-                    // Nested paren group — recurse and flatten (grammar: _paren_argument)
-                    self.advance();
-                    args.extend(self.parse_args()?);
-                }
-                Some(b'[') if self.probe_bracket_open().is_some() => {
-                    args.push(self.parse_bracket_arg()?);
-                }
-                Some(b'"') => {
-                    args.push(self.parse_quoted_arg()?);
-                }
-                _ => {
-                    let arg = self.parse_unquoted_arg()?;
-                    if !arg.value.is_empty() { args.push(arg); }
+    // Walk children, tracking which header command was last seen so the
+    // following `body` node knows where to go.
+    enum Last { If, ElseIf, Else }
+    let mut last = Last::If;
+    let mut pending_elseif_cond: Vec<Arg> = Vec::new();
+
+    for i in 0..node.child_count() {
+        let child = node.child(i).unwrap();
+        match child.kind() {
+            "if_command"     => { condition = get_arg_list(src, child); last = Last::If; }
+            "elseif_command" => { pending_elseif_cond = get_arg_list(src, child); last = Last::ElseIf; }
+            "else_command"   => { last = Last::Else; }
+            "body" => {
+                let body_nodes = translate_body(src, child);
+                match last {
+                    Last::If     => then_nodes = body_nodes,
+                    Last::ElseIf => elseif_branches.push((std::mem::take(&mut pending_elseif_cond), body_nodes)),
+                    Last::Else   => else_nodes = Some(body_nodes),
                 }
             }
+            "endif_command" => {}
+            _ => {}
         }
-        Ok(args)
     }
+    IfBlock { condition, then_nodes, elseif_branches, else_nodes, line }
+}
 
-    // ── Command name peek (without advancing) ─────────────────────────────────
+fn translate_foreach(src: &str, node: tree_sitter::Node) -> ForeachBlock {
+    let line = node.start_position().row + 1;
+    let mut args = Vec::new();
+    let mut body = Vec::new();
+    for i in 0..node.child_count() {
+        let child = node.child(i).unwrap();
+        match child.kind() {
+            "foreach_command"    => args = get_arg_list(src, child),
+            "body"               => body = translate_body(src, child),
+            "endforeach_command" => {}
+            _ => {}
+        }
+    }
+    ForeachBlock { args, body, line }
+}
 
-    /// Peek at the identifier that would be the next command name.
-    /// Returns `None` if there is no identifier next (e.g. only whitespace/EOF).
-    fn peek_command_name(&self) -> Option<String> {
-        let mut i = self.pos;
-        // Skip whitespace and comments (rough inline skip — doesn't need to be exact)
-        while i < self.src.len() && matches!(self.src[i], b' ' | b'\t' | b'\n' | b'\r') {
+fn translate_while(src: &str, node: tree_sitter::Node) -> WhileBlock {
+    let line = node.start_position().row + 1;
+    let mut condition = Vec::new();
+    let mut body = Vec::new();
+    for i in 0..node.child_count() {
+        let child = node.child(i).unwrap();
+        match child.kind() {
+            "while_command"    => condition = get_arg_list(src, child),
+            "body"             => body = translate_body(src, child),
+            "endwhile_command" => {}
+            _ => {}
+        }
+    }
+    WhileBlock { condition, body, line }
+}
+
+fn translate_function(src: &str, node: tree_sitter::Node) -> FunctionDef {
+    let line = node.start_position().row + 1;
+    let mut args = Vec::new();
+    let mut body = Vec::new();
+    for i in 0..node.child_count() {
+        let child = node.child(i).unwrap();
+        match child.kind() {
+            "function_command"    => args = get_arg_list(src, child),
+            "body"                => body = translate_body(src, child),
+            "endfunction_command" => {}
+            _ => {}
+        }
+    }
+    FunctionDef { args, body, line }
+}
+
+fn translate_macro(src: &str, node: tree_sitter::Node) -> MacroDef {
+    let line = node.start_position().row + 1;
+    let mut args = Vec::new();
+    let mut body = Vec::new();
+    for i in 0..node.child_count() {
+        let child = node.child(i).unwrap();
+        match child.kind() {
+            "macro_command"    => args = get_arg_list(src, child),
+            "body"             => body = translate_body(src, child),
+            "endmacro_command" => {}
+            _ => {}
+        }
+    }
+    MacroDef { args, body, line }
+}
+
+fn translate_block_def(src: &str, node: tree_sitter::Node) -> BlockDef {
+    let line = node.start_position().row + 1;
+    let mut args = Vec::new();
+    let mut body = Vec::new();
+    for i in 0..node.child_count() {
+        let child = node.child(i).unwrap();
+        match child.kind() {
+            "block_command"    => args = get_arg_list(src, child),
+            "body"             => body = translate_body(src, child),
+            "endblock_command" => {}
+            _ => {}
+        }
+    }
+    BlockDef { args, body, line }
+}
+
+fn translate_body(src: &str, node: tree_sitter::Node) -> Vec<Node> {
+    let mut nodes = Vec::new();
+    for i in 0..node.child_count() {
+        if let Some(n) = translate_node(src, node.child(i).unwrap()) {
+            nodes.push(n);
+        }
+    }
+    nodes
+}
+
+/// Extract the `argument_list` from a block-opening command node (e.g.
+/// `if_command`, `foreach_command`, …) and translate it to a flat `Vec<Arg>`.
+fn get_arg_list(src: &str, node: tree_sitter::Node) -> Vec<Arg> {
+    for i in 0..node.child_count() {
+        let child = node.child(i).unwrap();
+        if child.kind() == "argument_list" {
+            return translate_argument_list(src, child);
+        }
+    }
+    Vec::new()
+}
+
+fn node_text<'a>(src: &'a str, node: tree_sitter::Node) -> &'a str {
+    &src[node.byte_range()]
+}
+
+// ── Error detection ───────────────────────────────────────────────────────────
+
+fn first_parse_error(node: tree_sitter::Node, src: &str) -> Option<ParseError> {
+    if node.is_error() {
+        let pos = node.start_position();
+        let snippet: String = src[node.byte_range()].chars().take(40).collect();
+        return Some(ParseError {
+            message: format!("unexpected {:?}", snippet),
+            line:    pos.row + 1,
+            column:  pos.column + 1,
+        });
+    }
+    if node.is_missing() {
+        let pos = node.start_position();
+        return Some(ParseError {
+            message: format!("missing {}", node.kind()),
+            line:    pos.row + 1,
+            column:  pos.column + 1,
+        });
+    }
+    for i in 0..node.child_count() {
+        if let Some(e) = first_parse_error(node.child(i).unwrap(), src) {
+            return Some(e);
+        }
+    }
+    None
+}
+
+// ── Escape decoding ───────────────────────────────────────────────────────────
+
+/// Decode escape sequences in an unquoted argument's raw text.
+fn decode_unquoted(raw: &str) -> String {
+    let b = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() {
             i += 1;
-        }
-        // Skip a line comment if present
-        if self.src.get(i).copied() == Some(b'#') {
-            while i < self.src.len() && self.src[i] != b'\n' { i += 1; }
-            // After comment, recurse (but just advance past it for the peek)
-            while i < self.src.len() && matches!(self.src[i], b' ' | b'\t' | b'\n' | b'\r') {
-                i += 1;
+            match b[i] {
+                b'\n' => {}                                          // line continuation
+                b'\r' => { if i + 1 < b.len() && b[i + 1] == b'\n' { i += 1; } }
+                b't'  => out.push('\t'),
+                b'r'  => out.push('\r'),
+                b'n'  => out.push('\n'),
+                b';'  => out.push(';'),
+                c     => out.push(c as char),
             }
-        }
-        // Grammar: identifier = /[A-Za-z_][A-Za-z0-9_]*/
-        let start = i;
-        if !matches!(self.src.get(i).copied(), Some(b) if b.is_ascii_alphabetic() || b == b'_') {
-            return None;
-        }
-        while matches!(self.src.get(i).copied(), Some(b) if b.is_ascii_alphanumeric() || b == b'_') {
-            i += 1;
-        }
-        if i == start { return None; }
-        Some(std::str::from_utf8(&self.src[start..i]).unwrap_or("").to_lowercase())
-    }
-
-    // ── Command invocation ────────────────────────────────────────────────────
-
-    /// Parse `identifier whitespace* '(' args ')'`.
-    fn parse_command(&mut self) -> Result<CommandInvocation, ParseError> {
-        let cmd_line = self.line;
-        let name_start = self.pos;
-
-        // Grammar: identifier = /[A-Za-z_][A-Za-z0-9_]*/
-        match self.peek() {
-            Some(b) if b.is_ascii_alphabetic() || b == b'_' => {}
-            other => return Err(self.err(format!(
-                "expected command name, found {}",
-                other.map(|b| format!("{:?}", b as char)).unwrap_or_else(|| "EOF".into()),
-            ))),
-        }
-        while matches!(self.peek(), Some(b) if b.is_ascii_alphanumeric() || b == b'_') {
-            self.advance();
-        }
-        let name_raw = self.slice(name_start, self.pos).to_string();
-        let name = name_raw.to_lowercase();
-
-        self.skip_hspace(); // grammar: `repeat(/[\t ]/)`
-        self.expect(b'(')?;
-        let args = self.parse_args()?;
-
-        Ok(CommandInvocation { name, name_raw, args, line: cmd_line })
-    }
-
-    // ── Block parsers ─────────────────────────────────────────────────────────
-
-    /// Parse a body, stopping (without consuming) when the next command name is
-    /// one of `stop_at`. Handles nested blocks recursively.
-    fn parse_body(&mut self, stop_at: &[&str]) -> Result<Vec<Node>, ParseError> {
-        let mut nodes = Vec::new();
-        loop {
-            self.skip_sep();
-            if self.at_end() { break; }
-            match self.peek_command_name().as_deref() {
-                Some(name) if stop_at.contains(&name) => break,
-                None => break,
-                _ => {}
-            }
-            nodes.push(self.parse_node()?);
-        }
-        Ok(nodes)
-    }
-
-    /// Parse a single node (command or block).
-    fn parse_node(&mut self) -> Result<Node, ParseError> {
-        self.skip_sep();
-        let name = self.peek_command_name()
-            .ok_or_else(|| self.err("expected command"))?;
-
-        match name.as_str() {
-            "if"       => Ok(Node::If(self.parse_if()?)),
-            "foreach"  => Ok(Node::Foreach(self.parse_foreach()?)),
-            "while"    => Ok(Node::While(self.parse_while()?)),
-            "function" => Ok(Node::Function(self.parse_function()?)),
-            "macro"    => Ok(Node::Macro(self.parse_macro()?)),
-            "block"    => Ok(Node::Block(self.parse_block()?)),
-            _          => Ok(Node::Command(self.parse_command()?)),
-        }
-    }
-
-    fn parse_if(&mut self) -> Result<IfBlock, ParseError> {
-        let cmd = self.parse_command()?; // if(…)
-        let line = cmd.line;
-        let condition = cmd.args;
-
-        let then_nodes = self.parse_body(&["elseif", "else", "endif"])?;
-
-        let mut elseif_branches = Vec::new();
-        loop {
-            self.skip_sep();
-            if !matches!(self.peek_command_name().as_deref(), Some("elseif")) { break; }
-            let ei = self.parse_command()?;
-            let ei_body = self.parse_body(&["elseif", "else", "endif"])?;
-            elseif_branches.push((ei.args, ei_body));
-        }
-
-        let else_nodes = if matches!(self.peek_command_name().as_deref(), Some("else")) {
-            self.parse_command()?; // else()
-            Some(self.parse_body(&["endif"])?)
         } else {
-            None
-        };
-
-        self.skip_sep();
-        // Consume endif(…) — tolerate missing endif at EOF
-        if matches!(self.peek_command_name().as_deref(), Some("endif")) {
-            self.parse_command()?;
+            out.push(b[i] as char);
         }
-
-        Ok(IfBlock { condition, then_nodes, elseif_branches, else_nodes, line })
+        i += 1;
     }
+    out
+}
 
-    fn parse_foreach(&mut self) -> Result<ForeachBlock, ParseError> {
-        let cmd = self.parse_command()?;
-        let line = cmd.line;
-        let body = self.parse_body(&["endforeach"])?;
-        self.skip_sep();
-        if matches!(self.peek_command_name().as_deref(), Some("endforeach")) {
-            self.parse_command()?;
-        }
-        Ok(ForeachBlock { args: cmd.args, body, line })
-    }
-
-    fn parse_while(&mut self) -> Result<WhileBlock, ParseError> {
-        let cmd = self.parse_command()?;
-        let line = cmd.line;
-        let body = self.parse_body(&["endwhile"])?;
-        self.skip_sep();
-        if matches!(self.peek_command_name().as_deref(), Some("endwhile")) {
-            self.parse_command()?;
-        }
-        Ok(WhileBlock { condition: cmd.args, body, line })
-    }
-
-    fn parse_function(&mut self) -> Result<FunctionDef, ParseError> {
-        let cmd = self.parse_command()?;
-        let line = cmd.line;
-        let body = self.parse_body(&["endfunction"])?;
-        self.skip_sep();
-        if matches!(self.peek_command_name().as_deref(), Some("endfunction")) {
-            self.parse_command()?;
-        }
-        Ok(FunctionDef { args: cmd.args, body, line })
-    }
-
-    fn parse_macro(&mut self) -> Result<MacroDef, ParseError> {
-        let cmd = self.parse_command()?;
-        let line = cmd.line;
-        let body = self.parse_body(&["endmacro"])?;
-        self.skip_sep();
-        if matches!(self.peek_command_name().as_deref(), Some("endmacro")) {
-            self.parse_command()?;
-        }
-        Ok(MacroDef { args: cmd.args, body, line })
-    }
-
-    fn parse_block(&mut self) -> Result<BlockDef, ParseError> {
-        let cmd = self.parse_command()?;
-        let line = cmd.line;
-        let body = self.parse_body(&["endblock"])?;
-        self.skip_sep();
-        if matches!(self.peek_command_name().as_deref(), Some("endblock")) {
-            self.parse_command()?;
-        }
-        Ok(BlockDef { args: cmd.args, body, line })
-    }
-
-    // ── File ──────────────────────────────────────────────────────────────────
-
-    fn parse_file(&mut self) -> Result<CMakeFile, ParseError> {
-        let mut nodes = Vec::new();
-        loop {
-            self.skip_sep();
-            if self.at_end() { break; }
-            nodes.push(self.parse_node()?);
-        }
-        Ok(CMakeFile { nodes })
-    }
+/// Decode a quoted argument: strip surrounding `"` delimiters and decode
+/// escape sequences (same rules as unquoted, plus line continuation inside
+/// quotes).
+fn decode_quoted(raw: &str) -> String {
+    let inner = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(raw);
+    decode_unquoted(inner)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -895,19 +771,30 @@ mod tests {
     // ── Comments ──────────────────────────────────────────────────────────────
 
     #[test]
-    fn line_comment_ignored() {
+    fn line_comment_is_comment_node() {
+        // Top-level line comments become Node::Comment.
         let f = p("project(foo) # comment\nadd_executable(bar baz.c)");
-        assert_eq!(f.nodes.len(), 2);
+        assert_eq!(f.nodes.len(), 3); // project + comment + add_executable
+        assert!(matches!(f.nodes[1], Node::Comment(_)));
     }
 
     #[test]
-    fn bracket_comment_ignored() {
+    fn bracket_comment_is_comment_node() {
         let f = p("#[[ this whole\nblock is a comment ]]\nproject(foo)");
-        assert_eq!(f.nodes.len(), 1);
+        assert_eq!(f.nodes.len(), 2); // bracket_comment + project
+        assert!(matches!(f.nodes[0], Node::Comment(_)));
     }
 
     #[test]
-    fn inline_comment_in_args() {
+    fn only_comments_gives_comment_nodes() {
+        let f = p("# comment\n#[[ bracket ]]\n");
+        assert_eq!(f.nodes.len(), 2);
+        assert!(f.nodes.iter().all(|n| matches!(n, Node::Comment(_))));
+    }
+
+    #[test]
+    fn inline_comment_in_args_skipped() {
+        // Comments inside an argument list are not represented as arguments.
         let f = p("project(foo # name\n VERSION 1.0)");
         let Node::Command(c) = &f.nodes[0] else { panic!() };
         assert_eq!(c.arg_values(), vec!["foo", "VERSION", "1.0"]);
@@ -926,7 +813,7 @@ mod tests {
 
     #[test]
     fn nested_parens_flattened() {
-        let f = p("if(A AND (B OR C))");
+        let f = p("if(A AND (B OR C))\nendif()");
         let Node::If(b) = &f.nodes[0] else { panic!() };
         let vals: Vec<&str> = b.condition.iter().map(|a| a.value.as_str()).collect();
         assert_eq!(vals, vec!["A", "AND", "B", "OR", "C"]);
@@ -1066,7 +953,7 @@ mod tests {
     }
 
     #[test]
-    fn only_comments() {
-        assert!(p("# comment\n#[[ bracket ]]\n").nodes.is_empty());
+    fn only_whitespace() {
+        assert!(p("   \n\t\n  ").nodes.is_empty());
     }
 }

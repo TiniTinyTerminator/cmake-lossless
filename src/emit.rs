@@ -59,13 +59,14 @@ fn emit_nodes(nodes: &[Node], out: &mut String, depth: usize, opts: &EmitOptions
 
 fn emit_node(node: &Node, out: &mut String, depth: usize, opts: &EmitOptions) {
     match node {
-        Node::Command(c)  => emit_command(c, out, depth, opts),
-        Node::If(b)       => emit_if(b, out, depth, opts),
-        Node::Foreach(b)  => emit_foreach(b, out, depth, opts),
-        Node::While(b)    => emit_while(b, out, depth, opts),
-        Node::Function(b) => emit_function(b, out, depth, opts),
-        Node::Macro(b)    => emit_macro(b, out, depth, opts),
-        Node::Block(b)    => emit_block(b, out, depth, opts),
+        Node::Command(c)   => emit_command(c, out, depth, opts),
+        Node::If(b)        => emit_if(b, out, depth, opts),
+        Node::Foreach(b)   => emit_foreach(b, out, depth, opts),
+        Node::While(b)     => emit_while(b, out, depth, opts),
+        Node::Function(b)  => emit_function(b, out, depth, opts),
+        Node::Macro(b)     => emit_macro(b, out, depth, opts),
+        Node::Block(b)     => emit_block(b, out, depth, opts),
+        Node::Comment(txt) => emit_comment(txt, out, depth, opts),
     }
 }
 
@@ -149,6 +150,12 @@ fn emit_macro(block: &MacroDef, out: &mut String, depth: usize, opts: &EmitOptio
     emit_nodes(&block.body, out, depth + 1, opts);
     out.push_str(&ind(depth, opts));
     out.push_str("endmacro()\n");
+}
+
+fn emit_comment(text: &str, out: &mut String, depth: usize, opts: &EmitOptions) {
+    out.push_str(&ind(depth, opts));
+    out.push_str(text);
+    out.push('\n');
 }
 
 fn emit_block(block: &BlockDef, out: &mut String, depth: usize, opts: &EmitOptions) {
@@ -270,10 +277,10 @@ mod tests {
     }
 
     #[test]
-    fn comments_are_dropped() {
-        // Comments are not in the AST; emitter does not reproduce them.
+    fn comments_are_preserved() {
+        // Comments are now Node::Comment in the AST and emitted verbatim.
         let emitted = roundtrip("# comment\nproject(foo)\n");
-        assert!(!emitted.contains('#'));
+        assert!(emitted.contains("# comment"));
         assert!(emitted.contains("project(foo)"));
     }
 
