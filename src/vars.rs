@@ -47,6 +47,17 @@ pub fn collect(file: &CMakeFile) -> HashMap<String, String> {
                     vars.remove(name);
                 }
             }
+            "option" => {
+                // option(VAR_NAME "description" [default_value])
+                // args[0] = var name, args[1] = description, args[2] (optional) = default
+                let args = cmd.arg_values();
+                let Some(&name) = args.first() else { continue };
+                // Only insert if not already defined (option() respects existing cache values).
+                if !vars.contains_key(name) {
+                    let default = args.get(2).copied().unwrap_or("");
+                    vars.insert(name.to_string(), default.to_string());
+                }
+            }
             _ => {}
         }
     }
@@ -137,5 +148,27 @@ mod tests {
         let f = parse("set(OUT ${CMAKE_BINARY_DIR}/foo)").unwrap();
         let vars = collect(&f);
         assert_eq!(vars["OUT"], "${CMAKE_BINARY_DIR}/foo");
+    }
+
+    #[test]
+    fn option_with_default_records_value() {
+        let f = parse(r#"option(ENABLE_TESTS "Build tests" ON)"#).unwrap();
+        let vars = collect(&f);
+        assert_eq!(vars.get("ENABLE_TESTS").map(String::as_str), Some("ON"));
+    }
+
+    #[test]
+    fn option_without_default_records_empty_string() {
+        let f = parse(r#"option(MY_FLAG "A flag")"#).unwrap();
+        let vars = collect(&f);
+        assert_eq!(vars.get("MY_FLAG").map(String::as_str), Some(""));
+    }
+
+    #[test]
+    fn option_does_not_override_existing_set() {
+        let f = parse("set(ENABLE_TESTS OFF)\noption(ENABLE_TESTS \"doc\" ON)").unwrap();
+        let vars = collect(&f);
+        // set() ran first, option() must not overwrite it
+        assert_eq!(vars.get("ENABLE_TESTS").map(String::as_str), Some("OFF"));
     }
 }

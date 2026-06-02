@@ -54,6 +54,12 @@ pub fn platform_condition(args: &[Arg]) -> Option<&'static str> {
         // UNIX covers Linux + macOS + BSD; we leave this as "unix" so callers
         // can decide how to expand it.
         ["UNIX"]                                           => Some("unix"),
+        // Compound platform predicates.
+        ["UNIX", "AND", "NOT", "APPLE"]                   => Some("linux"),
+        ["NOT", "WIN32"]                                   => Some("unix"),
+        ["NOT", "APPLE"]                                   => Some("unix"),
+        ["WIN32", "AND", "MSVC"]                           => Some("windows"),
+        ["WIN32", "OR", "MINGW"]                           => Some("windows"),
         _ => None,
     }
 }
@@ -127,6 +133,53 @@ fn parse_atom<'t>(tokens: &'t [&str], vars: &HashMap<String, String>) -> Option<
             None
         }
 
+        // <a> VERSION_LESS <b>
+        [a, "VERSION_LESS", b, rest @ ..] if !is_operator(a) => {
+            match cmp_version(a, b) {
+                Some(ord) => Some((ord == std::cmp::Ordering::Less, rest)),
+                None => None,
+            }
+        }
+
+        // <a> VERSION_GREATER <b>
+        [a, "VERSION_GREATER", b, rest @ ..] if !is_operator(a) => {
+            match cmp_version(a, b) {
+                Some(ord) => Some((ord == std::cmp::Ordering::Greater, rest)),
+                None => None,
+            }
+        }
+
+        // <a> VERSION_EQUAL <b>
+        [a, "VERSION_EQUAL", b, rest @ ..] if !is_operator(a) => {
+            match cmp_version(a, b) {
+                Some(ord) => Some((ord == std::cmp::Ordering::Equal, rest)),
+                None => None,
+            }
+        }
+
+        // <a> VERSION_LESS_EQUAL <b>
+        [a, "VERSION_LESS_EQUAL", b, rest @ ..] if !is_operator(a) => {
+            match cmp_version(a, b) {
+                Some(ord) => Some((ord != std::cmp::Ordering::Greater, rest)),
+                None => None,
+            }
+        }
+
+        // <a> VERSION_GREATER_EQUAL <b>
+        [a, "VERSION_GREATER_EQUAL", b, rest @ ..] if !is_operator(a) => {
+            match cmp_version(a, b) {
+                Some(ord) => Some((ord != std::cmp::Ordering::Less, rest)),
+                None => None,
+            }
+        }
+
+        // <val> IN_LIST <list_var>
+        [val, "IN_LIST", list_var, rest @ ..] if !is_operator(val) => {
+            let list_str = vars.get(*list_var)?;
+            let items: Vec<&str> = list_str.split(';').collect();
+            Some((items.contains(val), rest))
+        }
+
         // Parenthesised sub-expression — find the matching ')' and recurse.
         // CMake flattens nested parens in arg parsing, so we won't usually see
         // them here, but handle the case for completeness.
@@ -158,9 +211,31 @@ fn parse_atom<'t>(tokens: &'t [&str], vars: &HashMap<String, String>) -> Option<
     }
 }
 
+/// Compare two version strings by splitting on `.` and comparing each component as `u32`.
+/// Returns `None` if either string contains a non-numeric component or a `${...}` variable ref.
+fn cmp_version(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    if a.contains("${") || b.contains("${") {
+        return None;
+    }
+    let parts_a: Vec<u32> = a.split('.').map(|p| p.parse::<u32>()).collect::<Result<_, _>>().ok()?;
+    let parts_b: Vec<u32> = b.split('.').map(|p| p.parse::<u32>()).collect::<Result<_, _>>().ok()?;
+    let len = parts_a.len().max(parts_b.len());
+    for i in 0..len {
+        let pa = parts_a.get(i).copied().unwrap_or(0);
+        let pb = parts_b.get(i).copied().unwrap_or(0);
+        match pa.cmp(&pb) {
+            std::cmp::Ordering::Equal => continue,
+            ord => return Some(ord),
+        }
+    }
+    Some(std::cmp::Ordering::Equal)
+}
+
 fn is_operator(s: &str) -> bool {
     matches!(s, "NOT" | "AND" | "OR" | "STREQUAL" | "MATCHES"
         | "EQUAL" | "LESS" | "GREATER" | "LESS_EQUAL" | "GREATER_EQUAL"
+        | "VERSION_LESS" | "VERSION_GREATER" | "VERSION_EQUAL"
+        | "VERSION_LESS_EQUAL" | "VERSION_GREATER_EQUAL"
         | "DEFINED" | "EXISTS" | "IS_DIRECTORY" | "IN_LIST")
 }
 
@@ -291,5 +366,101 @@ mod tests {
     fn complex_and_or() {
         assert_eq!(eval("TRUE AND FALSE OR TRUE"), Some(true));
         assert_eq!(eval("NOT FALSE AND NOT FALSE"), Some(true));
+    }
+
+    // ── VERSION_* operators ───────────────────────────────────────────────────
+
+    #[test]
+    fn version_less() {
+        assert_eq!(eval("1.2.3 VERSION_LESS 1.2.4"), Some(true));
+        assert_eq!(eval("1.2.4 VERSION_LESS 1.2.3"), Some(false));
+        assert_eq!(eval("1.2.3 VERSION_LESS 1.2.3"), Some(false));
+    }
+
+    #[test]
+    fn version_greater() {
+        assert_eq!(eval("2.0 VERSION_GREATER 1.9.9"), Some(true));
+        assert_eq!(eval("1.0 VERSION_GREATER 2.0"), Some(false));
+    }
+
+    #[test]
+    fn version_equal() {
+        assert_eq!(eval("1.2.3 VERSION_EQUAL 1.2.3"), Some(true));
+        assert_eq!(eval("1.2.3 VERSION_EQUAL 1.2.4"), Some(false));
+    }
+
+    #[test]
+    fn version_less_equal() {
+        assert_eq!(eval("1.2.3 VERSION_LESS_EQUAL 1.2.3"), Some(true));
+        assert_eq!(eval("1.2.2 VERSION_LESS_EQUAL 1.2.3"), Some(true));
+        assert_eq!(eval("1.2.4 VERSION_LESS_EQUAL 1.2.3"), Some(false));
+    }
+
+    #[test]
+    fn version_greater_equal() {
+        assert_eq!(eval("1.2.3 VERSION_GREATER_EQUAL 1.2.3"), Some(true));
+        assert_eq!(eval("1.2.4 VERSION_GREATER_EQUAL 1.2.3"), Some(true));
+        assert_eq!(eval("1.2.2 VERSION_GREATER_EQUAL 1.2.3"), Some(false));
+    }
+
+    #[test]
+    fn version_with_var_ref_is_unknown() {
+        assert_eq!(eval("${VERSION} VERSION_LESS 2.0"), None);
+    }
+
+    // ── IN_LIST operator ──────────────────────────────────────────────────────
+
+    #[test]
+    fn in_list_present() {
+        assert_eq!(
+            eval_with("foo IN_LIST MY_LIST", &[("MY_LIST", "foo;bar;baz")]),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn in_list_absent() {
+        assert_eq!(
+            eval_with("qux IN_LIST MY_LIST", &[("MY_LIST", "foo;bar;baz")]),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn in_list_missing_var_is_unknown() {
+        assert_eq!(eval_with("foo IN_LIST MISSING_VAR", &[]), None);
+    }
+
+    // ── Compound platform_condition ───────────────────────────────────────────
+
+    fn platform(src: &str) -> Option<&'static str> {
+        let f = parse(&format!("if({src})\nendif()")).unwrap();
+        let crate::Node::If(ib) = &f.nodes[0] else { panic!() };
+        platform_condition(&ib.condition)
+    }
+
+    #[test]
+    fn platform_unix_and_not_apple_is_linux() {
+        assert_eq!(platform("UNIX AND NOT APPLE"), Some("linux"));
+    }
+
+    #[test]
+    fn platform_not_win32_is_unix() {
+        assert_eq!(platform("NOT WIN32"), Some("unix"));
+    }
+
+    #[test]
+    fn platform_not_apple_is_unix() {
+        assert_eq!(platform("NOT APPLE"), Some("unix"));
+    }
+
+    #[test]
+    fn platform_win32_and_msvc_is_windows() {
+        assert_eq!(platform("WIN32 AND MSVC"), Some("windows"));
+    }
+
+    #[test]
+    fn platform_win32_or_mingw_is_windows() {
+        assert_eq!(platform("WIN32 OR MINGW"), Some("windows"));
     }
 }
