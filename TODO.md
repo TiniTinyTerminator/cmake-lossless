@@ -47,27 +47,15 @@
 
 ### eval.rs
 
-- **`VERSION_*` comparison operators** — `VERSION_LESS`, `VERSION_GREATER`,
-  `VERSION_EQUAL`, `VERSION_LESS_EQUAL`, `VERSION_GREATER_EQUAL` are listed in
-  `is_operator()` but `parse_atom` has no arm for them.  They're common in
-  `cmake_minimum_required` guards and feature-detection blocks.
+- ~~**`VERSION_*` comparison operators**~~ — Done. `cmp_version` helper + arms for all five operators in `parse_atom`; only evaluates literal (non-`${}`) tokens.
 
-- **`IN_LIST` operator** — `IN_LIST` is in `is_operator()` but unimplemented.
-  Evaluate `<val> IN_LIST <var>` by splitting the list variable on `;` and
-  checking membership.
+- ~~**`IN_LIST` operator**~~ — Done. `[val, "IN_LIST", list_var, rest @ ..]` arm looks up var, splits on `;`, checks membership.
 
-- **`MATCHES` regex operator** — currently always returns `None` with the note
-  "We don't want to pull in a regex crate."  Consider a minimal `regex-lite`
-  dep or a fallback that returns `None` only when the pattern contains special
-  characters (covering literal-equality patterns like `STREQUAL` already does).
+- **`MATCHES` regex operator** — still returns `None`; regex crate not added yet.
 
-- **Compound `platform_condition`** — `platform_condition()` returns `None`
-  for anything more than a single predicate.  Common patterns like
-  `UNIX AND NOT APPLE` (→ `"linux"`) or `WIN32 AND MSVC` (→ `"windows"`)
-  could be handled by a small decision table without full evaluation.
+- ~~**Compound `platform_condition`**~~ — Done. Added decision table: `UNIX AND NOT APPLE → "linux"`, `NOT WIN32 → "unix"`, `WIN32 AND MSVC → "windows"`, `WIN32 OR MINGW → "windows"`.
 
-- **`option()` tracking in vars** — `option(VAR "doc" DEFAULT)` sets a cache
-  variable; `vars::collect` currently ignores it.  Add an arm alongside `set`.
+- ~~**`option()` tracking in vars**~~ — Done. `"option"` arm in `vars::collect` stores the default value (args[2]) without overwriting an existing `set()`.
 
 ### vars.rs
 
